@@ -259,9 +259,8 @@ class AbstractEnv(gym.Env):
                         safety_room = abs(vj.trajectories[t][0][0] - vehicle.trajectories[t][0][0])
             else:
                 # compute the headway distance
-                # if vehicle is on the main road
-                if vehicle.lane_index == ("a", "b", 0) or vehicle.lane_index == (
-                        "b", "c", 0) or vehicle.lane_index == ("c", "d", 0):
+                # if vehicle is on the main road (判断edge适配双车道)
+                if vehicle.lane_index[0:2] in [("a", "b"), ("b", "c"), ("c", "d")]:
                     if surrounding_vehicles[0] and (
                             surrounding_vehicles[0].trajectories[t][0][0] - vehicle.trajectories[t][0][
                         0]) <= safety_room:
@@ -304,8 +303,8 @@ class AbstractEnv(gym.Env):
             # v_fl, v_rl = env_copy.road.neighbour_vehicles(vehicle)
             # print(env_copy.road.network.next_lane(vehicle.lane_index, position=vehicle.position))
 
-            # vehicle is on the ramp or not
-            if vehicle.lane_index == ("b", "c", 1):
+            # vehicle is on the ramp or not (改用新的合流道edge)
+            if vehicle.lane_index == ("m", "c", 0):
                 priority_number = -0.5
                 distance_to_merging_end = self.distance_to_merging_end(vehicle)
                 priority_number -= (self.ends[2] - distance_to_merging_end) / self.ends[2]
@@ -342,16 +341,15 @@ class AbstractEnv(gym.Env):
                 index = vehicle_and_action[2]
 
             available_actions = self._get_available_actions(vehicle, env_copy)
-            # vehicle is on the main lane
-            if vehicle.lane_index == ("a", "b", 0) or vehicle.lane_index == ("b", "c", 0) or vehicle.lane_index == (
-                    "c", "d", 0):
+            # vehicle is on the main lane (判断edge适配双车道)
+            if vehicle.lane_index[0:2] in [("a", "b"), ("b", "c"), ("c", "d")]:
                 v_fl, v_rl = env_copy.road.surrounding_vehicles(vehicle)
                 if len(env_copy.road.network.side_lanes(vehicle.lane_index)) != 0:
                     v_fr, v_rr = env_copy.road.surrounding_vehicles(vehicle,
                                                                     env_copy.road.network.side_lanes(
                                                                         vehicle.lane_index)[0])
                 # assume we can observe the ramp on this road
-                elif vehicle.lane_index == ("a", "b", 0) and vehicle.position[0] > self.ends[0]:
+                elif vehicle.lane_index[0:2] == ("a", "b") and vehicle.position[0] > self.ends[0]:
                     v_fr, v_rr = env_copy.road.surrounding_vehicles(vehicle, ("k", "b", 0))
                 else:
                     v_fr, v_rr = None, None
@@ -607,7 +605,7 @@ class AbstractEnv(gym.Env):
 
     def distance_to_merging_end(self, vehicle):
         distance_to_end = self.ends[2]
-        if vehicle.lane_index == ("b", "c", 1):
+        if vehicle.lane_index == ("m", "c", 0):  # 改用新的合流道edge
             distance_to_end = sum(self.ends[:3]) - vehicle.position[0]
         return distance_to_end
 
@@ -620,7 +618,7 @@ class AbstractEnv(gym.Env):
                     headway_distance = hd
 
             # also consider the vehicles on the next road segmentation connected to the current lane
-            if (vehicle.lane_index != ("b", "c", 1)) and (
+            if (vehicle.lane_index != ("m", "c", 0)) and (
                     v.lane_index == self.road.network.next_lane(vehicle.lane_index, position=vehicle.position)) and \
                     (v.position[0] > vehicle.position[0]):
                 hd = v.position[0] - vehicle.position[0]

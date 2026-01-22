@@ -1,0 +1,479 @@
+# 主路改为全程同向双车道 - 完整修改总结
+
+## 一、修改概述
+
+将 `highway-env` 环境中的主路从**单车道**改为**全程同向双车道**，匝道并入右侧主路车道（y=0），左侧主路车道（y=-4）用于超车和让行。同时将合流道改用独立的 edge "m" 避免 lane_index 冲突。
+
+---
+
+## 二、详细修改清单
+
+### 修改 1: `merge_env_v1.py` - 道路构建函数 `_make_road()`
+
+**文件路径**: `highway-env/highway_env/envs/merge_env_v1.py`  
+**修改位置**: 第 184-218 行
+
+**原代码**:
+```python
+def _make_road(self, ) -> None:
+    """
+    Make a road composed of a straight highway and a merging lane.
+    :return: the road
+    """
+    net = RoadNetwork()
+
+    # Highway lanes
+    c, s, n = LineType.CONTINUOUS_LINE, LineType.STRIPED, LineType.NONE
+    net.add_lane("a", "b", StraightLane([0, 0], [sum(self.ends[:2]), 0], line_types=[c, c]))
+    net.add_lane("b", "c",
+                 StraightLane([sum(self.ends[:2]), 0], [sum(self.ends[:3]), 0], line_types=[c, s]))
+    net.add_lane("c", "d", StraightLane([sum(self.ends[:3]), 0], [sum(self.ends), 0], line_types=[c, c]))
+
+    # Merging lane
+    amplitude = 3.25
+    ljk = StraightLane([0, 6.5 + 4], [self.ends[0], 6.5 + 4], line_types=[c, c], forbidden=True)
+    lkb = SineLane(ljk.position(self.ends[0], -amplitude), ljk.position(sum(self.ends[:2]), -amplitude),
+                   amplitude, 2 * np.pi / (2 * self.ends[1]), np.pi / 2, line_types=[c, c], forbidden=True)
+    lbc = StraightLane(lkb.position(self.ends[1], 0), lkb.position(self.ends[1], 0) + [self.ends[2], 0],
+                       line_types=[n, c], forbidden=True)
+    net.add_lane("j", "k", ljk)
+    net.add_lane("k", "b", lkb)
+    net.add_lane("b", "c", lbc)
+    road = Road(network=net, np_random=self.np_random, record_history=self.config["show_trajectories"])
+    road.objects.append(Obstacle(road, lbc.position(self.ends[2], 0)))
+    self.road = road
+```
+
+**新代码**:
+```python
+def _make_road(self, ) -> None:
+    """
+    Make a road composed of a straight highway (dual lanes) and a merging lane.
+    :return: the road
+    """
+    net = RoadNetwork()
+
+    # Highway lanes - 主路双车道 (y=0右车道, y=-4左车道)
+    c, s, n = LineType.CONTINUOUS_LINE, LineType.STRIPED, LineType.NONE
+    
+    # a->b段: 双车道
+    net.add_lane("a", "b", StraightLane([0, 0], [sum(self.ends[:2]), 0], line_types=[s, c]))                # 右车道(lane 0): 左虚右实
+    net.add_lane("a", "b", StraightLane([0, -4], [sum(self.ends[:2]), -4], line_types=[c, s]))              # 左车道(lane 1): 左实右虚
+    
+    # b->c段: 双车道
+    net.add_lane("b", "c", StraightLane([sum(self.ends[:2]), 0], [sum(self.ends[:3]), 0], line_types=[s, s]))   # 右车道(lane 0): 左虚右虚（合流区）
+    net.add_lane("b", "c", StraightLane([sum(self.ends[:2]), -4], [sum(self.ends[:3]), -4], line_types=[c, s])) # 左车道(lane 1): 左实右虚
+    
+    # c->d段: 双车道
+    net.add_lane("c", "d", StraightLane([sum(self.ends[:3]), 0], [sum(self.ends), 0], line_types=[s, c]))   # 右车道(lane 0): 左虚右实
+    net.add_lane("c", "d", StraightLane([sum(self.ends[:3]), -4], [sum(self.ends), -4], line_types=[c, s])) # 左车道(lane 1): 左实右虚
+
+    # Merging lane - 匝道(使用独立edge "m"避免与主路lane_index冲突)
+    amplitude = 3.25
+    ljk = StraightLane([0, 6.5 + 4], [self.ends[0], 6.5 + 4], line_types=[c, c], forbidden=True)
+    lkb = SineLane(ljk.position(self.ends[0], -amplitude), ljk.position(sum(self.ends[:2]), -amplitude),
+                   amplitude, 2 * np.pi / (2 * self.ends[1]), np.pi / 2, line_types=[c, c], forbidden=True)
+    lbc = StraightLane(lkb.position(self.ends[1], 0), lkb.position(self.ends[1], 0) + [self.ends[2], 0],
+                       line_types=[n, c], forbidden=True)
+    net.add_lane("j", "k", ljk)
+    net.add_lane("k", "b", lkb)
+    net.add_lane("m", "c", lbc)  # 改用独立edge "m"
+    road = Road(network=net, np_random=self.np_random, record_history=self.config["show_trajectories"])
+    road.objects.append(Obstacle(road, lbc.position(self.ends[2], 0)))
+    self.road = road
+```
+
+**修改说明**:
+- 为主路 a→b、b→c、c→d 各段增加第二条车道（y=-4）
+- 调整车道线类型：两车道之间为虚线（可变道），外侧为实线
+- 合流道从 `("b","c",lbc)` 改为 `("m","c",lbc)`，使用独立 edge "m"
+
+---
+
+### 修改 2: `merge_env_v1.py` - 车辆生成函数 `_make_vehicles()`
+
+**文件路径**: `highway-env/highway_env/envs/merge_env_v1.py`  
+**修改位置**: 第 261-280 行
+
+**原代码**:
+```python
+"""spawn the CAV on the straight road first"""
+for _ in range(num_CAV // 2):
+    ego_vehicle = self.action_type.vehicle_class(road, road.network.get_lane(("a", "b", 0)).position(
+        spawn_point_s_c.pop(0) + loc_noise.pop(0), 0), speed=initial_speed.pop(0))
+    self.controlled_vehicles.append(ego_vehicle)
+    road.vehicles.append(ego_vehicle)
+
+# ... (匝道车辆生成代码不变)
+
+"""spawn the HDV on the main road first"""
+for _ in range(num_HDV // 2):
+    road.vehicles.append(
+        other_vehicles_type(road, road.network.get_lane(("a", "b", 0)).position(
+            spawn_point_s_h.pop(0) + loc_noise.pop(0), 0),
+                            speed=initial_speed.pop(0)))
+```
+
+**新代码**:
+```python
+"""spawn the CAV on the straight road first"""
+for _ in range(num_CAV // 2):
+    lane_id = np.random.choice([0, 1])  # 随机选择主路车道(0或1)
+    ego_vehicle = self.action_type.vehicle_class(road, road.network.get_lane(("a", "b", lane_id)).position(
+        spawn_point_s_c.pop(0) + loc_noise.pop(0), 0), speed=initial_speed.pop(0))
+    self.controlled_vehicles.append(ego_vehicle)
+    road.vehicles.append(ego_vehicle)
+
+# ... (匝道车辆生成代码不变)
+
+"""spawn the HDV on the main road first"""
+for _ in range(num_HDV // 2):
+    lane_id = np.random.choice([0, 1])  # 随机选择主路车道(0或1)
+    road.vehicles.append(
+        other_vehicles_type(road, road.network.get_lane(("a", "b", lane_id)).position(
+            spawn_point_s_h.pop(0) + loc_noise.pop(0), 0),
+                            speed=initial_speed.pop(0)))
+```
+
+**修改说明**:
+- 主路车辆生成时随机选择 lane 0（右车道）或 lane 1（左车道）
+- 保持 CAV 和 HDV 数量不变
+
+---
+
+### 修改 3: `merge_env_v1.py` - 智能体奖励函数 `_agent_reward()`
+
+**文件路径**: `highway-env/highway_env/envs/merge_env_v1.py`  
+**修改位置**: 第 73 行
+
+**原代码**:
+```python
+# compute cost for staying on the merging lane
+if vehicle.lane_index == ("b", "c", 1):
+    Merging_lane_cost = - np.exp(-(vehicle.position[0] - sum(self.ends[:3])) ** 2 / (
+            10 * self.ends[2]))
+else:
+    Merging_lane_cost = 0
+```
+
+**新代码**:
+```python
+# compute cost for staying on the merging lane
+if vehicle.lane_index == ("m", "c", 0):  # 改用独立edge "m"
+    Merging_lane_cost = - np.exp(-(vehicle.position[0] - sum(self.ends[:3])) ** 2 / (
+            10 * self.ends[2]))
+else:
+    Merging_lane_cost = 0
+```
+
+**修改说明**:
+- 将合流道判定从 `("b","c",1)` 改为 `("m","c",0)`
+
+---
+
+### 修改 4: `merge_env_v1.py` - 区域奖励函数 `_regional_reward()`
+
+**文件路径**: `highway-env/highway_env/envs/merge_env_v1.py`  
+**修改位置**: 第 94-117 行
+
+**原代码**:
+```python
+# vehicle is on the main road
+if vehicle.lane_index == ("a", "b", 0) or vehicle.lane_index == ("b", "c", 0) or vehicle.lane_index == (
+        "c", "d", 0):
+    v_fl, v_rl = self.road.surrounding_vehicles(vehicle)
+    if len(self.road.network.side_lanes(vehicle.lane_index)) != 0:
+        v_fr, v_rr = self.road.surrounding_vehicles(vehicle,
+                                                    self.road.network.side_lanes(
+                                                        vehicle.lane_index)[0])
+    elif vehicle.lane_index == ("a", "b", 0) and vehicle.position[0] > self.ends[0]:
+        v_fr, v_rr = self.road.surrounding_vehicles(vehicle, ("k", "b", 0))
+    else:
+        v_fr, v_rr = None, None
+else:
+    # vehicle is on the ramp
+    v_fr, v_rr = self.road.surrounding_vehicles(vehicle)
+    if len(self.road.network.side_lanes(vehicle.lane_index)) != 0:
+        v_fl, v_rl = self.road.surrounding_vehicles(vehicle,
+                                                    self.road.network.side_lanes(
+                                                        vehicle.lane_index)[0])
+    elif vehicle.lane_index == ("k", "b", 0):
+        v_fl, v_rl = self.road.surrounding_vehicles(vehicle, ("a", "b", 0))
+    else:
+        v_fl, v_rl = None, None
+```
+
+**新代码**:
+```python
+# vehicle is on the main road (判断edge而非完整lane_index,适配双车道)
+if vehicle.lane_index[0:2] in [("a", "b"), ("b", "c"), ("c", "d")]:
+    v_fl, v_rl = self.road.surrounding_vehicles(vehicle)
+    if len(self.road.network.side_lanes(vehicle.lane_index)) != 0:
+        v_fr, v_rr = self.road.surrounding_vehicles(vehicle,
+                                                    self.road.network.side_lanes(
+                                                        vehicle.lane_index)[0])
+    elif vehicle.lane_index[0:2] == ("a", "b") and vehicle.position[0] > self.ends[0]:
+        v_fr, v_rr = self.road.surrounding_vehicles(vehicle, ("k", "b", 0))
+    else:
+        v_fr, v_rr = None, None
+else:
+    # vehicle is on the ramp (匝道/合流道)
+    v_fr, v_rr = self.road.surrounding_vehicles(vehicle)
+    if len(self.road.network.side_lanes(vehicle.lane_index)) != 0:
+        v_fl, v_rl = self.road.surrounding_vehicles(vehicle,
+                                                    self.road.network.side_lanes(
+                                                        vehicle.lane_index)[0])
+    elif vehicle.lane_index == ("k", "b", 0):
+        v_fl, v_rl = self.road.surrounding_vehicles(vehicle, ("a", "b", 0))
+    else:
+        v_fl, v_rl = None, None
+```
+
+**修改说明**:
+- 使用 `vehicle.lane_index[0:2]` 提取 edge 进行判断
+- 支持主路任意车道（lane 0 或 lane 1）
+
+---
+
+### 修改 5: `road.py` - 邻车搜索函数 `surrounding_vehicles()`
+
+**文件路径**: `highway-env/highway_env/road/road.py`  
+**修改位置**: 第 309-339 行
+
+**原代码**:
+```python
+# we do not consider obstacles
+for v in self.vehicles:
+    if v is not vehicle and not isinstance(v, Landmark):
+        if lane_index == ("a", "b", 0) or lane_index == ("b", "c", 0) or lane_index == (
+                "c", "d", 0):
+            if lane_index == ("a", "b", 0) and (
+                    v.lane_index == ("a", "b", 0) or v.lane_index == ("b", "c", 0)):
+                s_v, lat_v = v.position
+            elif lane_index == ("b", "c", 0) and (
+                    v.lane_index == ("a", "b", 0) or v.lane_index == ("b", "c", 0) or v.lane_index == (
+            "c", "d", 0)):
+                s_v, lat_v = v.position
+            elif lane_index == ("c", "d", 0) and (v.lane_index == ("b", "c", 0) or v.lane_index == (
+            "c", "d", 0)):
+                s_v, lat_v = v.position
+            else:
+                continue
+        else:
+            if lane_index == ("j", "k", 0) and (
+                    v.lane_index == ("j", "k", 0) or v.lane_index == ("k", "b", 0)):
+                s_v, lat_v = v.position
+            elif lane_index == ("k", "b", 0) and (
+                    v.lane_index == ("j", "k", 0) or v.lane_index == ("k", "b", 0) or v.lane_index == (
+            "b", "c", 1)):
+                s_v, lat_v = v.position
+            elif lane_index == ("b", "c", 1) and (
+                    v.lane_index == ("k", "b", 0) or v.lane_index == (
+            "b", "c", 1)):
+                s_v, lat_v = v.position
+            else:
+                continue
+```
+
+**新代码**:
+```python
+# we do not consider obstacles
+for v in self.vehicles:
+    if v is not vehicle and not isinstance(v, Landmark):
+        # 获取当前要查找的车道的edge和候选车辆的edge
+        current_edge = lane_index[0:2]
+        v_edge = v.lane_index[0:2]
+        
+        # 主路车道：支持双车道，任意lane_id
+        if current_edge in [("a", "b"), ("b", "c"), ("c", "d")]:
+            # 主路各段可以看到相邻段的车辆
+            if current_edge == ("a", "b") and v_edge in [("a", "b"), ("b", "c")]:
+                s_v, lat_v = v.position
+            elif current_edge == ("b", "c") and v_edge in [("a", "b"), ("b", "c"), ("c", "d")]:
+                s_v, lat_v = v.position
+            elif current_edge == ("c", "d") and v_edge in [("b", "c"), ("c", "d")]:
+                s_v, lat_v = v.position
+            else:
+                continue
+        # 匝道/合流道
+        else:
+            # 匝道起始段可以看到匝道弯道段
+            if lane_index == ("j", "k", 0) and v.lane_index in [("j", "k", 0), ("k", "b", 0)]:
+                s_v, lat_v = v.position
+            # 匝道弯道段可以看到起始段和合流段
+            elif lane_index == ("k", "b", 0) and v.lane_index in [("j", "k", 0), ("k", "b", 0), ("m", "c", 0)]:
+                s_v, lat_v = v.position
+            # 合流段可以看到匝道弯道段
+            elif lane_index == ("m", "c", 0) and v.lane_index in [("k", "b", 0), ("m", "c", 0)]:
+                s_v, lat_v = v.position
+            else:
+                continue
+```
+
+**修改说明**:
+- 使用 edge 判断替代完整 lane_index 判断
+- 支持双车道主路的邻车搜索
+- 将合流道从 `("b","c",1)` 改为 `("m","c",0)`
+
+---
+
+### 修改 6: `abstract.py` - 车头时距计算函数 `_compute_headway_distance()`
+
+**文件路径**: `highway-env/highway_env/envs/common/abstract.py`  
+**修改位置**: 第 263 行
+
+**原代码**:
+```python
+# if vehicle is on the main road
+if vehicle.lane_index == ("a", "b", 0) or vehicle.lane_index == (
+        "b", "c", 0) or vehicle.lane_index == ("c", "d", 0):
+    if surrounding_vehicles[0] and (
+            surrounding_vehicles[0].trajectories[t][0][0] - vehicle.trajectories[t][0][
+        0]) <= safety_room:
+        safety_room = surrounding_vehicles[0].trajectories[t][0][0] - vehicle.trajectories[t][0][0]
+```
+
+**新代码**:
+```python
+# if vehicle is on the main road (判断edge适配双车道)
+if vehicle.lane_index[0:2] in [("a", "b"), ("b", "c"), ("c", "d")]:
+    if surrounding_vehicles[0] and (
+            surrounding_vehicles[0].trajectories[t][0][0] - vehicle.trajectories[t][0][
+        0]) <= safety_room:
+        safety_room = surrounding_vehicles[0].trajectories[t][0][0] - vehicle.trajectories[t][0][0]
+```
+
+**修改说明**:
+- 使用 `vehicle.lane_index[0:2]` 判断是否在主路上
+
+---
+
+### 修改 7: `abstract.py` - 安全监督器优先级判断
+
+**文件路径**: `highway-env/highway_env/envs/common/abstract.py`  
+**修改位置**: 第 307 行
+
+**原代码**:
+```python
+# vehicle is on the ramp or not
+if vehicle.lane_index == ("b", "c", 1):
+    priority_number = -0.5
+```
+
+**新代码**:
+```python
+# vehicle is on the ramp or not (改用新的合流道edge)
+if vehicle.lane_index == ("m", "c", 0):
+    priority_number = -0.5
+```
+
+**修改说明**:
+- 将合流道判定从 `("b","c",1)` 改为 `("m","c",0)`
+
+---
+
+### 修改 8: `abstract.py` - 安全监督器邻车观察逻辑
+
+**文件路径**: `highway-env/highway_env/envs/common/abstract.py`  
+**修改位置**: 第 344-368 行
+
+**原代码**:
+```python
+# vehicle is on the main lane
+if vehicle.lane_index == ("a", "b", 0) or vehicle.lane_index == ("b", "c", 0) or vehicle.lane_index == (
+        "c", "d", 0):
+    v_fl, v_rl = env_copy.road.surrounding_vehicles(vehicle)
+    if len(env_copy.road.network.side_lanes(vehicle.lane_index)) != 0:
+        v_fr, v_rr = env_copy.road.surrounding_vehicles(vehicle,
+                                                        env_copy.road.network.side_lanes(
+                                                            vehicle.lane_index)[0])
+    elif vehicle.lane_index == ("a", "b", 0) and vehicle.position[0] > self.ends[0]:
+        v_fr, v_rr = env_copy.road.surrounding_vehicles(vehicle, ("k", "b", 0))
+    else:
+        v_fr, v_rr = None, None
+```
+
+**新代码**:
+```python
+# vehicle is on the main lane (判断edge适配双车道)
+if vehicle.lane_index[0:2] in [("a", "b"), ("b", "c"), ("c", "d")]:
+    v_fl, v_rl = env_copy.road.surrounding_vehicles(vehicle)
+    if len(env_copy.road.network.side_lanes(vehicle.lane_index)) != 0:
+        v_fr, v_rr = env_copy.road.surrounding_vehicles(vehicle,
+                                                        env_copy.road.network.side_lanes(
+                                                            vehicle.lane_index)[0])
+    elif vehicle.lane_index[0:2] == ("a", "b") and vehicle.position[0] > self.ends[0]:
+        v_fr, v_rr = env_copy.road.surrounding_vehicles(vehicle, ("k", "b", 0))
+    else:
+        v_fr, v_rr = None, None
+```
+
+**修改说明**:
+- 使用 `vehicle.lane_index[0:2]` 判断是否在主路上
+
+---
+
+### 修改 9: `abstract.py` - 合流终点距离计算函数
+
+**文件路径**: `highway-env/highway_env/envs/common/abstract.py`  
+**修改位置**: 第 608 行
+
+**原代码**:
+```python
+def distance_to_merging_end(self, vehicle):
+    distance_to_end = self.ends[2]
+    if vehicle.lane_index == ("b", "c", 1):
+        distance_to_end = sum(self.ends[:3]) - vehicle.position[0]
+    return distance_to_end
+```
+
+**新代码**:
+```python
+def distance_to_merging_end(self, vehicle):
+    distance_to_end = self.ends[2]
+    if vehicle.lane_index == ("m", "c", 0):  # 改用新的合流道edge
+        distance_to_end = sum(self.ends[:3]) - vehicle.position[0]
+    return distance_to_end
+```
+
+**修改说明**:
+- 将合流道判定从 `("b","c",1)` 改为 `("m","c",0)`
+
+---
+
+
+修改10 （同9）
+abstract.py::_compute_headway_distance() 里的 ("b","c",1)
+
+## 三、核心设计原则
+
+1. **基于 edge 判断而非完整 lane_index**
+   - 主路：`lane_index[0:2] in [("a","b"), ("b","c"), ("c","d")]`
+   - 匝道：`lane_index in [("j","k",0), ("k","b",0), ("m","c",0)]`
+
+2. **支持双车道主路**
+   - 右车道：y=0, lane_id=0
+   - 左车道：y=-4, lane_id=1
+   - 任意 lane_id 都被正确识别为主路车辆
+
+3. **使用独立 edge "m" 避免冲突**
+   - 合流道从 `("b","c",1)` 改为 `("m","c",0)`
+   - 避免与主路左车道 `("b","c",1)` 的 lane_index 冲突
+
+4. **车道线类型符合真实道路规范**
+   - 主路两侧：实线（不可越线）
+   - 主路中间：虚线（允许变道）
+   - 合流区域：虚线（允许并入）
+
+---
+
+## 四、测试验证结果
+
+✅ 所有测试通过：
+- 道路结构正确（主路各段2条车道，匝道各段1条车道）
+- 车辆能在两条主路车道上随机分布
+- 邻车搜索功能正常
+- 区域奖励计算正常
+- 环境运行稳定
+- 渲染显示正确
+

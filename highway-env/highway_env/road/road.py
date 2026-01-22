@@ -309,31 +309,31 @@ class Road(object):
         # we do not consider obstacles
         for v in self.vehicles:
             if v is not vehicle and not isinstance(v, Landmark):
-                if lane_index == ("a", "b", 0) or lane_index == ("b", "c", 0) or lane_index == (
-                        "c", "d", 0):
-                    if lane_index == ("a", "b", 0) and (
-                            v.lane_index == ("a", "b", 0) or v.lane_index == ("b", "c", 0)):
+                # 获取当前要查找的车道的edge和候选车辆的edge
+                current_edge = lane_index[0:2]
+                v_edge = v.lane_index[0:2]
+                
+                # 主路车道：支持双车道，任意lane_id
+                if current_edge in [("a", "b"), ("b", "c"), ("c", "d")]:
+                    # 主路各段可以看到相邻段的车辆
+                    if current_edge == ("a", "b") and v_edge in [("a", "b"), ("b", "c")]:
                         s_v, lat_v = v.position
-                    elif lane_index == ("b", "c", 0) and (
-                            v.lane_index == ("a", "b", 0) or v.lane_index == ("b", "c", 0) or v.lane_index == (
-                    "c", "d", 0)):
+                    elif current_edge == ("b", "c") and v_edge in [("a", "b"), ("b", "c"), ("c", "d")]:
                         s_v, lat_v = v.position
-                    elif lane_index == ("c", "d", 0) and (v.lane_index == ("b", "c", 0) or v.lane_index == (
-                    "c", "d", 0)):
+                    elif current_edge == ("c", "d") and v_edge in [("b", "c"), ("c", "d")]:
                         s_v, lat_v = v.position
                     else:
                         continue
+                # 匝道/合流道
                 else:
-                    if lane_index == ("j", "k", 0) and (
-                            v.lane_index == ("j", "k", 0) or v.lane_index == ("k", "b", 0)):
+                    # 匝道起始段可以看到匝道弯道段
+                    if lane_index == ("j", "k", 0) and v.lane_index in [("j", "k", 0), ("k", "b", 0)]:
                         s_v, lat_v = v.position
-                    elif lane_index == ("k", "b", 0) and (
-                            v.lane_index == ("j", "k", 0) or v.lane_index == ("k", "b", 0) or v.lane_index == (
-                    "b", "c", 1)):
+                    # 匝道弯道段可以看到起始段和合流段
+                    elif lane_index == ("k", "b", 0) and v.lane_index in [("j", "k", 0), ("k", "b", 0), ("m", "c", 0)]:
                         s_v, lat_v = v.position
-                    elif lane_index == ("b", "c", 1) and (
-                            v.lane_index == ("k", "b", 0) or v.lane_index == (
-                    "b", "c", 1)):
+                    # 合流段可以看到匝道弯道段
+                    elif lane_index == ("m", "c", 0) and v.lane_index in [("k", "b", 0), ("m", "c", 0)]:
                         s_v, lat_v = v.position
                     else:
                         continue

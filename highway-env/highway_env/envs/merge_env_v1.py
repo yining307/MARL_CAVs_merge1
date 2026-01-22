@@ -70,7 +70,7 @@ class MergeEnv(AbstractEnv):
         # the optimal reward is 0
         scaled_speed = utils.lmap(vehicle.speed, self.config["reward_speed_range"], [0, 1])                     # 速度归一化
         # compute cost for staying on the merging lane
-        if vehicle.lane_index == ("b", "c", 1):                                                                 # 车辆在合流道上
+        if vehicle.lane_index == ("m", "c", 0):                                                                 # 车辆在合流道上(改用独立edge "m")
             Merging_lane_cost = - np.exp(-(vehicle.position[0] - sum(self.ends[:3])) ** 2 / (
                     10 * self.ends[2]))                                                                         # 合流道上的车辆
         else:
@@ -91,31 +91,30 @@ class MergeEnv(AbstractEnv):
         for vehicle in self.controlled_vehicles:                                                                # 对于每一个车辆
             neighbor_vehicle = []                                                                               # 邻近车辆
 
-            # vehicle is on the main road
-            if vehicle.lane_index == ("a", "b", 0) or vehicle.lane_index == ("b", "c", 0) or vehicle.lane_index == (
-                    "c", "d", 0):                                                                               # 车辆在主干道上
+            # vehicle is on the main road (判断edge而非完整lane_index,适配双车道)
+            if vehicle.lane_index[0:2] in [("a", "b"), ("b", "c"), ("c", "d")]:                              # 车辆在主干道上(任意lane)
                 v_fl, v_rl = self.road.surrounding_vehicles(vehicle)                                            # 前车和后车
-                if len(self.road.network.side_lanes(vehicle.lane_index)) != 0:                                  # 如果车道不是最左边的车道
+                if len(self.road.network.side_lanes(vehicle.lane_index)) != 0:                                  # 如果有相邻车道
                     v_fr, v_rr = self.road.surrounding_vehicles(vehicle,
                                                                 self.road.network.side_lanes(
-                                                                    vehicle.lane_index)[0])                     # 右边的车道
+                                                                    vehicle.lane_index)[0])                     # 相邻车道的前后车
                 # assume we can observe the ramp on this road
-                elif vehicle.lane_index == ("a", "b", 0) and vehicle.position[0] > self.ends[0]:                # 如果车辆在合流道上
-                    v_fr, v_rr = self.road.surrounding_vehicles(vehicle, ("k", "b", 0))                         # 右边的车道
+                elif vehicle.lane_index[0:2] == ("a", "b") and vehicle.position[0] > self.ends[0]:             # 如果在a-b段且靠近合流区
+                    v_fr, v_rr = self.road.surrounding_vehicles(vehicle, ("k", "b", 0))                         # 观察匝道弯道段
                 else:
-                    v_fr, v_rr = None, None                                                                     # 否则没有右边的车道
+                    v_fr, v_rr = None, None                                                                     # 否则没有相邻车道
             else:
-                # vehicle is on the ramp
+                # vehicle is on the ramp (匝道/合流道)
                 v_fr, v_rr = self.road.surrounding_vehicles(vehicle)                                            # 前车和后车
-                if len(self.road.network.side_lanes(vehicle.lane_index)) != 0:                                  # 如果车道不是最左边的车道
+                if len(self.road.network.side_lanes(vehicle.lane_index)) != 0:                                  # 如果有相邻车道
                     v_fl, v_rl = self.road.surrounding_vehicles(vehicle,
                                                                 self.road.network.side_lanes(
-                                                                    vehicle.lane_index)[0])                     # 左边的车道
+                                                                    vehicle.lane_index)[0])                     # 相邻车道的前后车
                 # assume we can observe the straight road on the ramp
-                elif vehicle.lane_index == ("k", "b", 0):                                                       # 如果车辆在主干道上
-                    v_fl, v_rl = self.road.surrounding_vehicles(vehicle, ("a", "b", 0))                         # 左边的车道
+                elif vehicle.lane_index == ("k", "b", 0):                                                       # 如果在匝道弯道段
+                    v_fl, v_rl = self.road.surrounding_vehicles(vehicle, ("a", "b", 0))                         # 观察主路右车道
                 else:
-                    v_fl, v_rl = None, None                                                                     # 否则没有左边的车道
+                    v_fl, v_rl = None, None                                                                     # 否则没有相邻车道
             for v in [v_fl, v_fr, vehicle, v_rl, v_rr]:                                                         # 对于每一个车辆
                 if type(v) is MDPVehicle and v is not None:                                                     # 如果车辆是MDPVehicle类型
                     neighbor_vehicle.append(v)                                                                  # 添加车辆
@@ -183,28 +182,36 @@ class MergeEnv(AbstractEnv):
 
     def _make_road(self, ) -> None:                                                                             # 创建道路
         """
-        Make a road composed of a straight highway and a merging lane.
+        Make a road composed of a straight highway (dual lanes) and a merging lane.
         :return: the road
         """
         net = RoadNetwork()                                                                                     # 道路网络
 
-        # Highway lanes
+        # Highway lanes - 主路双车道 (y=0右车道, y=-4左车道)
         c, s, n = LineType.CONTINUOUS_LINE, LineType.STRIPED, LineType.NONE                                     # 线类型
-        net.add_lane("a", "b", StraightLane([0, 0], [sum(self.ends[:2]), 0], line_types=[c, c]))                # 添加车道
-        net.add_lane("b", "c",
-                     StraightLane([sum(self.ends[:2]), 0], [sum(self.ends[:3]), 0], line_types=[c, s]))         # 添加车道
-        net.add_lane("c", "d", StraightLane([sum(self.ends[:3]), 0], [sum(self.ends), 0], line_types=[c, c]))   # 添加车道
+        
+        # a->b段: 双车道
+        net.add_lane("a", "b", StraightLane([0, 0], [sum(self.ends[:2]), 0], line_types=[s, c]))                # 右车道(lane 0): 左虚右实
+        net.add_lane("a", "b", StraightLane([0, -4], [sum(self.ends[:2]), -4], line_types=[c, s]))              # 左车道(lane 1): 左实右虚
+        
+        # b->c段: 双车道
+        net.add_lane("b", "c", StraightLane([sum(self.ends[:2]), 0], [sum(self.ends[:3]), 0], line_types=[s, s]))   # 右车道(lane 0): 左虚右实
+        net.add_lane("b", "c", StraightLane([sum(self.ends[:2]), -4], [sum(self.ends[:3]), -4], line_types=[c, s])) # 左车道(lane 1): 左实右虚
+        
+        # c->d段: 双车道
+        net.add_lane("c", "d", StraightLane([sum(self.ends[:3]), 0], [sum(self.ends), 0], line_types=[s, c]))   # 右车道(lane 0): 左虚右实
+        net.add_lane("c", "d", StraightLane([sum(self.ends[:3]), -4], [sum(self.ends), -4], line_types=[c, s])) # 左车道(lane 1): 左实右虚
 
-        # Merging lane
+        # Merging lane - 匝道(使用独立edge "m"避免与主路lane_index冲突)
         amplitude = 3.25                                                                                        # 振幅
         ljk = StraightLane([0, 6.5 + 4], [self.ends[0], 6.5 + 4], line_types=[c, c], forbidden=True)            # 直线车道
         lkb = SineLane(ljk.position(self.ends[0], -amplitude), ljk.position(sum(self.ends[:2]), -amplitude),
                        amplitude, 2 * np.pi / (2 * self.ends[1]), np.pi / 2, line_types=[c, c], forbidden=True) # 正弦车道
         lbc = StraightLane(lkb.position(self.ends[1], 0), lkb.position(self.ends[1], 0) + [self.ends[2], 0],
-                           line_types=[n, c], forbidden=True)                                                   # 直线车道
-        net.add_lane("j", "k", ljk)                                                                             # 添加车道
-        net.add_lane("k", "b", lkb)                                                                             # 添加车道
-        net.add_lane("b", "c", lbc)                                                                             # 添加车道
+                           line_types=[n, c], forbidden=True)                                                   # 合流段直线车道
+        net.add_lane("j", "k", ljk)                                                                             # 添加匝道起始段
+        net.add_lane("k", "b", lkb)                                                                             # 添加匝道弯道段
+        net.add_lane("m", "c", lbc)                                                                             # 添加合流段(改用独立edge "m")
         road = Road(network=net, np_random=self.np_random, record_history=self.config["show_trajectories"])     # 道路
         road.objects.append(Obstacle(road, lbc.position(self.ends[2], 0)))                                      # 障碍物
         self.road = road                                                                                        # 道路
@@ -252,7 +259,8 @@ class MergeEnv(AbstractEnv):
 
         """spawn the CAV on the straight road first"""
         for _ in range(num_CAV // 2):                                                                           # 对于每一个CAV
-            ego_vehicle = self.action_type.vehicle_class(road, road.network.get_lane(("a", "b", 0)).position(
+            lane_id = np.random.choice([0, 1])                                                                  # 随机选择主路车道(0或1)
+            ego_vehicle = self.action_type.vehicle_class(road, road.network.get_lane(("a", "b", lane_id)).position(
                 spawn_point_s_c.pop(0) + loc_noise.pop(0), 0), speed=initial_speed.pop(0))                      # 创建车辆
             self.controlled_vehicles.append(ego_vehicle)                                                        # 添加车辆
             road.vehicles.append(ego_vehicle)                                                                   # 添加车辆
@@ -265,8 +273,9 @@ class MergeEnv(AbstractEnv):
 
         """spawn the HDV on the main road first"""
         for _ in range(num_HDV // 2):                                                                           # 对于每一个HDV
+            lane_id = np.random.choice([0, 1])                                                                  # 随机选择主路车道(0或1)
             road.vehicles.append(
-                other_vehicles_type(road, road.network.get_lane(("a", "b", 0)).position(                        # 创建车辆
+                other_vehicles_type(road, road.network.get_lane(("a", "b", lane_id)).position(                  # 创建车辆
                     spawn_point_s_h.pop(0) + loc_noise.pop(0), 0),                                              # 位置
                                     speed=initial_speed.pop(0)))                                                # 速度
 
