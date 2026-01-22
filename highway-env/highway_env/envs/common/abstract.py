@@ -341,31 +341,52 @@ class AbstractEnv(gym.Env):
                 index = vehicle_and_action[2]
 
             available_actions = self._get_available_actions(vehicle, env_copy)
-            # vehicle is on the main lane (判断edge适配双车道)
-            if vehicle.lane_index[0:2] in [("a", "b"), ("b", "c"), ("c", "d")]:
-                v_fl, v_rl = env_copy.road.surrounding_vehicles(vehicle)
-                if len(env_copy.road.network.side_lanes(vehicle.lane_index)) != 0:
-                    v_fr, v_rr = env_copy.road.surrounding_vehicles(vehicle,
-                                                                    env_copy.road.network.side_lanes(
-                                                                        vehicle.lane_index)[0])
-                # assume we can observe the ramp on this road
-                elif vehicle.lane_index[0:2] == ("a", "b") and vehicle.position[0] > self.ends[0]:
-                    v_fr, v_rr = env_copy.road.surrounding_vehicles(vehicle, ("k", "b", 0))
-                else:
-                    v_fr, v_rr = None, None
-
-            # vehicle is on the ramp
+            
+            # 收集邻域车辆（与 _regional_reward 逻辑一致）
+            neighbor_vehicles = []  # 存储 [v_fl, v_fr, v_rl, v_rr] 位置的车辆
+            
+            # 确定要观测的车道列表
+            lanes_to_observe = [vehicle.lane_index]
+            edge = vehicle.lane_index[0:2]
+            lane_id = vehicle.lane_index[2]
+            
+            # Case A: 车辆在主路上
+            if edge in [("a", "b"), ("b", "c"), ("c", "d")]:
+                # A1: 主路双车道互为相邻
+                other_main_lane_id = 1 - lane_id
+                lanes_to_observe.append((edge[0], edge[1], other_main_lane_id))
+                # A2: 右车道在特定区域额外观测匝道/合流段
+                if lane_id == 0:
+                    if edge == ("a", "b") and vehicle.position[0] > self.ends[0]:
+                        lanes_to_observe.append(("k", "b", 0))
+                    elif edge == ("b", "c"):
+                        lanes_to_observe.append(("m", "c", 0))
+            # Case B: 车辆在匝道/合流道上
             else:
-                v_fr, v_rr = env_copy.road.surrounding_vehicles(vehicle)
-                if len(env_copy.road.network.side_lanes(vehicle.lane_index)) != 0:
-                    v_fl, v_rl = env_copy.road.surrounding_vehicles(vehicle,
-                                                                    env_copy.road.network.side_lanes(
-                                                                        vehicle.lane_index)[0])
-                # assume we can observe the straight road on the ramp
-                elif vehicle.lane_index == ("k", "b", 0):
-                    v_fl, v_rl = env_copy.road.surrounding_vehicles(vehicle, ("a", "b", 0))
-                else:
-                    v_fl, v_rl = None, None
+                if vehicle.lane_index == ("k", "b", 0):
+                    lanes_to_observe.append(("a", "b", 0))
+                elif vehicle.lane_index == ("m", "c", 0):
+                    lanes_to_observe.append(("b", "c", 0))
+            
+            # 对每条车道找前后车
+            all_neighbors = []
+            for lane_idx in lanes_to_observe:
+                try:
+                    v_front, v_rear = env_copy.road.neighbour_vehicles(vehicle, lane_idx)
+                    # 过滤掉 Obstacle 对象，只保留 Vehicle 类型
+                    if v_front is not None and not isinstance(v_front, Obstacle):
+                        all_neighbors.append(v_front)
+                    if v_rear is not None and not isinstance(v_rear, Obstacle):
+                        all_neighbors.append(v_rear)
+                except (KeyError, IndexError):
+                    continue
+            
+            # 为了兼容后续代码，我们仍然提供 v_fl, v_fr, v_rl, v_rr 变量
+            # 但现在它们是从 all_neighbors 中提取的（前4个）
+            v_fl = all_neighbors[0] if len(all_neighbors) > 0 else None
+            v_fr = all_neighbors[1] if len(all_neighbors) > 1 else None
+            v_rl = all_neighbors[2] if len(all_neighbors) > 2 else None
+            v_rr = all_neighbors[3] if len(all_neighbors) > 3 else None
 
             # propograte the vehicle for n steps
             for t in range(n_points):

@@ -87,39 +87,87 @@ class MergeEnv(AbstractEnv):
                  + self.config["HEADWAY_COST"] * (Headway_cost if Headway_cost < 0 else 0)                      # 计算总的奖励
         return reward                                                                                           # 返回奖励
 
-    def _regional_reward(self):                                                                                 # 区域奖励
-        for vehicle in self.controlled_vehicles:                                                                # 对于每一个车辆
-            neighbor_vehicle = []                                                                               # 邻近车辆
-
-            # vehicle is on the main road (判断edge而非完整lane_index,适配双车道)
-            if vehicle.lane_index[0:2] in [("a", "b"), ("b", "c"), ("c", "d")]:                              # 车辆在主干道上(任意lane)
-                v_fl, v_rl = self.road.surrounding_vehicles(vehicle)                                            # 前车和后车
-                if len(self.road.network.side_lanes(vehicle.lane_index)) != 0:                                  # 如果有相邻车道
-                    v_fr, v_rr = self.road.surrounding_vehicles(vehicle,
-                                                                self.road.network.side_lanes(
-                                                                    vehicle.lane_index)[0])                     # 相邻车道的前后车
-                # assume we can observe the ramp on this road
-                elif vehicle.lane_index[0:2] == ("a", "b") and vehicle.position[0] > self.ends[0]:             # 如果在a-b段且靠近合流区
-                    v_fr, v_rr = self.road.surrounding_vehicles(vehicle, ("k", "b", 0))                         # 观察匝道弯道段
-                else:
-                    v_fr, v_rr = None, None                                                                     # 否则没有相邻车道
+    def _regional_reward(self):
+        """
+        计算区域奖励：基于车辆邻域内所有CAV的局部奖励平均值
+        
+        邻域定义（双车道主路 + 匝道合流场景）：
+        1. 主路车辆：
+           - 本车道前后车
+           - 相邻主路车道（lane 0 <-> lane 1）前后车
+           - 右车道(lane 0)在特定区域额外观测匝道车辆：
+             * AB段后100m：额外观测匝道弯道段("k","b",0)
+             * BC段全程：额外观测合流段("m","c",0)
+        2. 匝道车辆：
+           - 本车道前后车
+           - 匝道弯道段("k","b",0)额外观测主路右车道("a","b",0)
+           - 合流段("m","c",0)额外观测主路右车道("b","c",0)
+        
+        使用 neighbour_vehicles 确保严格车道级筛选，避免双车道混淆
+        """
+        for vehicle in self.controlled_vehicles:
+            neighbor_vehicle = []  # 存储邻域内所有MDPVehicle
+            
+            # Step 1: 确定当前车辆要观测的所有车道（包括本车道和相邻车道）
+            lanes_to_observe = [vehicle.lane_index]  # 首先加入本车道
+            
+            edge = vehicle.lane_index[0:2]  # 当前edge (from, to)
+            lane_id = vehicle.lane_index[2]  # 当前lane_id
+            
+            # Case A: 车辆在主路上
+            if edge in [("a", "b"), ("b", "c"), ("c", "d")]:
+                # A1: 主路双车道互为相邻（lane 0 <-> lane 1）
+                other_main_lane_id = 1 - lane_id  # 0变1，1变0
+                lanes_to_observe.append((edge[0], edge[1], other_main_lane_id))
+                
+                # A2: 右车道在特定区域额外观测匝道/合流段
+                if lane_id == 0:  # 只有右车道需要额外观测
+                    # AB段后100m：额外观测匝道弯道段
+                    if edge == ("a", "b") and vehicle.position[0] > self.ends[0]:
+                        lanes_to_observe.append(("k", "b", 0))
+                    # BC段全程：额外观测合流段
+                    elif edge == ("b", "c"):
+                        lanes_to_observe.append(("m", "c", 0))
+            
+            # Case B: 车辆在匝道/合流道上
             else:
-                # vehicle is on the ramp (匝道/合流道)
-                v_fr, v_rr = self.road.surrounding_vehicles(vehicle)                                            # 前车和后车
-                if len(self.road.network.side_lanes(vehicle.lane_index)) != 0:                                  # 如果有相邻车道
-                    v_fl, v_rl = self.road.surrounding_vehicles(vehicle,
-                                                                self.road.network.side_lanes(
-                                                                    vehicle.lane_index)[0])                     # 相邻车道的前后车
-                # assume we can observe the straight road on the ramp
-                elif vehicle.lane_index == ("k", "b", 0):                                                       # 如果在匝道弯道段
-                    v_fl, v_rl = self.road.surrounding_vehicles(vehicle, ("a", "b", 0))                         # 观察主路右车道
-                else:
-                    v_fl, v_rl = None, None                                                                     # 否则没有相邻车道
-            for v in [v_fl, v_fr, vehicle, v_rl, v_rr]:                                                         # 对于每一个车辆
-                if type(v) is MDPVehicle and v is not None:                                                     # 如果车辆是MDPVehicle类型
-                    neighbor_vehicle.append(v)                                                                  # 添加车辆
-            regional_reward = sum(v.local_reward for v in neighbor_vehicle)                                     # 区域奖励
-            vehicle.regional_reward = regional_reward / sum(1 for _ in filter(None.__ne__, neighbor_vehicle))
+                # B1: 匝道弯道段：额外观测主路右车道AB段
+                if vehicle.lane_index == ("k", "b", 0):
+                    lanes_to_observe.append(("a", "b", 0))
+                # B2: 合流段：额外观测主路右车道BC段
+                elif vehicle.lane_index == ("m", "c", 0):
+                    lanes_to_observe.append(("b", "c", 0))
+            
+            # Step 2: 对每条要观测的车道，找出该车道上的前后车
+            for lane_idx in lanes_to_observe:
+                try:
+                    # 使用 neighbour_vehicles 进行严格车道级筛选
+                    # 它会将 vehicle 投影到目标车道，然后在该车道几何范围内找前后车
+                    v_front, v_rear = self.road.neighbour_vehicles(vehicle, lane_idx)
+                    
+                    # 只收集 MDPVehicle 类型的车辆（CAV），排除HDV和障碍物
+                    if v_front is not None and type(v_front) is MDPVehicle:
+                        neighbor_vehicle.append(v_front)
+                    if v_rear is not None and type(v_rear) is MDPVehicle:
+                        neighbor_vehicle.append(v_rear)
+                except (KeyError, IndexError):
+                    # 如果车道不存在或其他异常，跳过该车道
+                    continue
+            
+            # Step 3: 将自己也加入邻域
+            neighbor_vehicle.append(vehicle)
+            
+            # Step 4: 去重（同一辆车可能在多个车道扫描中被找到）
+            neighbor_vehicle = list(set(neighbor_vehicle))
+            
+            # Step 5: 计算区域奖励（邻域内所有CAV的local_reward平均值）
+            if len(neighbor_vehicle) > 0:
+                regional_reward = sum(v.local_reward for v in neighbor_vehicle) / len(neighbor_vehicle)
+            else:
+                # 极端情况：邻域为空（理论上不应该，因为至少有自己）
+                regional_reward = vehicle.local_reward
+            
+            vehicle.regional_reward = regional_reward
 
     def step(self, action: int) -> Tuple[np.ndarray, float, bool, dict]:                                        # 步骤
         agent_info = []                                                                                         # 代理信息
