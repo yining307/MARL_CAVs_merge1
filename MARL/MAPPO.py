@@ -1,11 +1,16 @@
 import torch as th
 from torch import nn
+import os
 import configparser
 
 # config_dir = 'configs/configs_ppo.ini'
-config_dir = 'MARL/configs/configs_ppo.ini'                                              # 配置文件的路径
+config_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), 'configs', 'configs_ppo.ini'))
 config = configparser.ConfigParser()                                                # 创建配置文件解析器
-config.read(config_dir, encoding='utf-8')                                                             # 读取配置文件
+_read_files = config.read(config_dir, encoding='utf-8')                                                             # 读取配置文件
+if len(_read_files) == 0:
+    raise RuntimeError(f"Failed to read config file: {config_dir}, cwd={os.getcwd()}")
+if not config.has_section('MODEL_CONFIG'):
+    raise RuntimeError(f"Config file missing [MODEL_CONFIG]: {config_dir}")
 torch_seed = config.getint('MODEL_CONFIG', 'torch_seed')                            # 获取model_config部分的torch_seed的值，并返回为整型
 th.manual_seed(torch_seed)                                                          # 以torch_seed的值为种子，初始化生成随机数生成器的种子
 th.backends.cudnn.benchmark = False                                                 # 为cudnn的后端设置benchmark属性为False
@@ -18,7 +23,7 @@ th.backends.cudnn.benchmark = True  # 启用 cudnn benchmark 加速
 from torch.optim import Adam, RMSprop                                               # 从torch.optim中导入Adam和RMSprop优化器
 
 import numpy as np
-import os, logging
+import logging
 from copy import deepcopy
 from single_agent.Memory_common import OnPolicyReplayMemory
 from single_agent.Model_common import ActorNetwork, CriticNetwork
@@ -49,6 +54,27 @@ class MAPPO:
         self.state_dim = state_dim                                                                      # 状态维度
         self.action_dim = action_dim                                                                    # 动作维度
         self.env_state, self.action_mask = self.env.reset()                                             # 初始化环境状态和动作掩码
+
+        self.is_vector_env = hasattr(self.env, 'num_envs')
+        self.n_envs = int(getattr(self.env, 'num_envs', 1))
+        self._completed_episode_stats = []
+        self.episode_done = False
+
+        if self.is_vector_env:
+            self.n_agents = int(self.env_state.shape[1])
+            self.train_num_CAV = int(self.n_agents)
+            self.episode_rewards = []
+            self.average_speed = []
+            self.epoch_steps = []
+            self.average_drfi = []
+            self.episode_collision = []
+            self._vec_episode_reward = np.zeros(self.n_envs, dtype=np.float64)
+            self._vec_episode_steps = np.zeros(self.n_envs, dtype=np.int64)
+            self._vec_speed_sum = np.zeros(self.n_envs, dtype=np.float64)
+            self._vec_drfi_sum = np.zeros(self.n_envs, dtype=np.float64)
+        else:
+            self.n_agents = len(self.env.controlled_vehicles)
+            self.train_num_CAV = None
         self.n_episodes = 0                                                                             # 记录智能体与环境交互的轮数
         self.n_steps = 0                                                                                # 记录智能体与环境交互的步数
         self.max_steps = max_steps                                                                      # 最大步数
@@ -99,12 +125,33 @@ class MAPPO:
 
         # 若有GPU，则将actor、critic、actor_target、critic_target网络放到GPU上运行以加速运算
 
-        self.episode_rewards = [0]
-        self.average_speed = [0]
-        self.epoch_steps = [0]
+        if not self.is_vector_env:
+            self.episode_rewards = [0]
+            self.average_speed = [0]
+            self.epoch_steps = [0]
+            self.average_drfi = [0]
+            self.episode_collision = [0]
+
+    def pop_completed_episode_stats(self):
+        completed = self._completed_episode_stats
+        self._completed_episode_stats = []
+        return completed
+
+    def _discount_and_push(self, states, actions, rewards, final_value):
+        if len(states) == 0:
+            return
+        rewards_np = np.array(rewards, dtype=np.float64)
+        if self.reward_scale > 0:
+            rewards_np = rewards_np / self.reward_scale
+        final_value_np = np.asarray(final_value, dtype=np.float64).reshape(-1)
+        for agent_id in range(self.n_agents):
+            rewards_np[:, agent_id] = self._discount_reward(rewards_np[:, agent_id], final_value_np[agent_id])
+        self.memory.push(states, actions, rewards_np.tolist())
 
     # agent interact with the environment to collect experience 智能体与环境交互以收集经验
     def interact(self):
+        if getattr(self, 'is_vector_env', False):
+            return self._interact_vector()
         if (self.max_steps is not None) and (self.n_steps >= self.max_steps):                   # 判断智能体与环境交互的步数是否达到最大步数
             self.env_state, _ = self.env.reset()                                                # 初始化/重置环境
             self.n_steps = 0                                                                    # 初始化/重置智能体与环境交互的步数
@@ -113,6 +160,10 @@ class MAPPO:
         rewards = []                                                                            # 创建空列表用于存储智能体的状态、动作和奖励
         done = True                                                                             # 记录智能体与环境交互是否结束
         average_speed = 0                                                                       # 重置平均速度
+        drfi_sum = 0
+        episode_collision_flag = 0
+
+        self._completed_episode_stats = []
 
         self.n_agents = len(self.env.controlled_vehicles)                                       # 获取环境中的智能体数量
 
@@ -131,14 +182,16 @@ class MAPPO:
                 reward = [global_reward] * self.n_agents                                        # 则计算全局奖励
             rewards.append(reward)                                                              # 将奖励添加到rewards列表中
             average_speed += info["average_speed"]                                              # 计算平均速度
+            drfi_sum += info.get("drfi_mean", 0.0)
             final_state = next_state                                                            # 记录最终状态
             self.env_state = next_state                                                         # 更新环境状态
 
             #print(self.env_state)  type() .shape len() a[:1,:,:]
-            self.env.render()
+            #self.env.render()
 
             self.n_steps += 1                                                                   # 计算智能体与环境交互的步数计数
             if done:
+                episode_collision_flag = 1 if any(v.crashed for v in self.env.controlled_vehicles) else 0
                 self.env_state, _ = self.env.reset()                                            # 重置环境
                 break
 
@@ -149,8 +202,21 @@ class MAPPO:
             self.episode_done = True                                                            # 记录智能体与环境交互是否结束
             self.episode_rewards.append(0)                                                      # 重置轮数奖励
             self.average_speed[-1] = average_speed / self.epoch_steps[-1]                       # 计算平均速度
+            self.average_drfi[-1] = drfi_sum / self.epoch_steps[-1]
+            self.episode_collision[-1] = episode_collision_flag
             self.average_speed.append(0)                                                        # 重置平均速度
+            self.average_drfi.append(0)
             self.epoch_steps.append(0)                                                          # 重置步数
+            self.episode_collision.append(0)
+
+            self._completed_episode_stats.append({
+                'episode': self.n_episodes,
+                'episode_reward': float(self.episode_rewards[-2]),
+                'episode_steps': int(self.epoch_steps[-2]),
+                'avg_speed': float(self.average_speed[-2]),
+                'avg_drfi': float(self.average_drfi[-2]),
+                'collision': int(self.episode_collision[-2]),
+            })
         else:
             self.episode_done = False                                                           # 记录智能体与环境交互是否结束
             final_action = self.action(final_state,self.n_agents)                                             # 根据最终状态获取最终动作
@@ -164,6 +230,114 @@ class MAPPO:
 
         rewards = rewards.tolist()                                                              # 将rewards转换为列表
         self.memory.push(states, actions, rewards)                                              # 将states、actions和rewards添加到memory中
+
+    def _interact_vector(self):
+        if (self.max_steps is not None) and (self.n_steps >= self.max_steps):
+            self.env_state, self.action_mask = self.env.reset(num_CAV=self.train_num_CAV)
+            self.n_steps = 0
+            self._vec_episode_reward[:] = 0
+            self._vec_episode_steps[:] = 0
+            self._vec_speed_sum[:] = 0
+            self._vec_drfi_sum[:] = 0
+
+        self._completed_episode_stats = []
+        self.episode_done = False
+
+        self.n_agents = int(self.env_state.shape[1])
+        n_envs = int(self.n_envs)
+        states_buf = [[] for _ in range(n_envs)]
+        actions_buf = [[] for _ in range(n_envs)]
+        rewards_buf = [[] for _ in range(n_envs)]
+
+        for _ in range(self.roll_out_n_steps):
+            for e in range(n_envs):
+                states_buf[e].append(self.env_state[e])
+
+            actions_int = [self.exploration_action(self.env_state[e], self.n_agents) for e in range(n_envs)]
+            env_actions = [tuple(a) for a in actions_int]
+            for e in range(n_envs):
+                actions_buf[e].append([index_to_one_hot(a, self.action_dim) for a in actions_int[e]])
+
+            next_states, global_rewards, dones, infos = self.env.step(env_actions)
+
+            global_rewards = np.asarray(global_rewards)
+            dones_arr = np.asarray(dones)
+            if dones_arr.ndim > 1:
+                dones_scalar = np.any(dones_arr, axis=1)
+            else:
+                dones_scalar = dones_arr
+
+            for e in range(n_envs):
+                gr = global_rewards[e]
+                if np.ndim(gr) > 0:
+                    gr = float(np.mean(gr))
+                else:
+                    gr = float(gr)
+
+                self._vec_episode_reward[e] += gr
+                self._vec_episode_steps[e] += 1
+                self._vec_speed_sum[e] += float(infos[e].get('average_speed', 0.0))
+                self._vec_drfi_sum[e] += float(infos[e].get('drfi_mean', 0.0))
+
+                if self.reward_type == "regionalR":
+                    reward_vec = infos[e]["regional_rewards"]
+                else:
+                    reward_vec = [gr] * self.n_agents
+                rewards_buf[e].append(reward_vec)
+
+            self.env_state = next_states
+            self.n_steps += n_envs
+
+            if np.any(dones_scalar):
+                collisions = self.env.get_collisions()
+                for e, d in enumerate(dones_scalar):
+                    if not bool(d):
+                        continue
+
+                    final_value = [0.0] * self.n_agents
+                    self._discount_and_push(states_buf[e], actions_buf[e], rewards_buf[e], final_value)
+
+                    steps = int(self._vec_episode_steps[e])
+                    avg_speed = float(self._vec_speed_sum[e] / steps) if steps > 0 else 0.0
+                    avg_drfi = float(self._vec_drfi_sum[e] / steps) if steps > 0 else 0.0
+                    collision_flag = 1 if bool(collisions[e]) else 0
+
+                    self.n_episodes += 1
+                    self.episode_rewards.append(float(self._vec_episode_reward[e]))
+                    self.epoch_steps.append(steps)
+                    self.average_speed.append(avg_speed)
+                    self.average_drfi.append(avg_drfi)
+                    self.episode_collision.append(collision_flag)
+
+                    self._completed_episode_stats.append({
+                        'episode': self.n_episodes,
+                        'episode_reward': float(self._vec_episode_reward[e]),
+                        'episode_steps': steps,
+                        'avg_speed': avg_speed,
+                        'avg_drfi': avg_drfi,
+                        'collision': collision_flag,
+                    })
+                    self.episode_done = True
+
+                    self._vec_episode_reward[e] = 0.0
+                    self._vec_episode_steps[e] = 0
+                    self._vec_speed_sum[e] = 0.0
+                    self._vec_drfi_sum[e] = 0.0
+
+                    obs, mask = self.env.reset_at(e, num_CAV=self.train_num_CAV)
+                    self.env_state[e] = obs
+                    self.action_mask[e] = mask
+                    states_buf[e] = []
+                    actions_buf[e] = []
+                    rewards_buf[e] = []
+
+        for e in range(n_envs):
+            if len(states_buf[e]) == 0:
+                continue
+            final_state = self.env_state[e]
+            final_action = self.action(final_state, self.n_agents)
+            final_value = self.value(final_state, final_action)
+            self._discount_and_push(states_buf[e], actions_buf[e], rewards_buf[e], final_value)
 
     # train on a roll out batch
     def train(self):                                                                            # 训练
@@ -260,13 +434,15 @@ class MAPPO:
         return values                                                                           # 返回价值
 
     # evaluation the learned agent
-    def evaluation(self, env, output_dir, eval_episodes=1, is_train=True):                      # 对智能体的评估环节
+    def evaluation(self, env, output_dir, eval_episodes=1, is_train=True, record_video=False):                      # 对智能体的评估环节
         rewards = []
         infos = []                                                                              # 创建空列表用于存储信息
         avg_speeds = []                                                                         # 信息
         steps = []                                                                              # 步数
         vehicle_speed = []                                                                      # 车速
         vehicle_position = []                                                                   # 位置
+        eval_avg_drfis = []
+        eval_collisions = []
         video_recorder = None                                                                   # 初始化视频记录器
         seeds = [int(s) for s in self.test_seeds.split(',')]                                    # 将测试种子切片后转换为整型
 
@@ -290,31 +466,41 @@ class MAPPO:
                 state, action_mask = env.reset(is_training=False, testing_seeds=seeds[i])                           # 对测试环境进行重建
 
             n_agents = len(env.controlled_vehicles)                                                                 # 获取环境中的智能体数量
-            rendered_frame = env.render(mode="rgb_array")                                                           # 每一轮评估时都进行渲染
-            video_filename = os.path.join(output_dir,
-                                          "testing_episode{}".format(self.n_episodes + 1) + '_{}'.format(i) +
-                                          '.mp4')                                                                   # 保存训练视频
-            # Init video recording
-            if video_filename is not None:
-                print("Recording video to {} ({}x{}x{}@{}fps)".format(video_filename, *rendered_frame.shape,
-                                                                      5))                                           # 输出视频信息
-                video_recorder = VideoRecorder(video_filename,
-                                               frame_size=rendered_frame.shape, fps=5)                              # 创建视频记录器
-                video_recorder.add_frame(rendered_frame)                                                            # 添加帧
+            if record_video:
+                rendered_frame = env.render(mode="rgb_array")                                                           # 每一轮评估时都进行渲染
+                video_filename = os.path.join(output_dir,
+                                              "testing_episode{}".format(self.n_episodes + 1) + '_{}'.format(i) +
+                                              '.mp4')                                                                   # 保存训练视频
+                if video_filename is not None:
+                    print("Recording video to {} ({}x{}x{}@{}fps)".format(video_filename, *rendered_frame.shape,
+                                                                          5))                                           # 输出视频信息
+                    video_recorder = VideoRecorder(video_filename,
+                                                   frame_size=rendered_frame.shape, fps=5)                              # 创建视频记录器
+                    video_recorder.add_frame(rendered_frame)                                                            # 添加帧
+                else:
+                    video_recorder = None                                                                               # 否则视频记录器为空
             else:
-                video_recorder = None                                                                               # 否则视频记录器为空
+                video_recorder = None
 
             while not done:                                                                                         # 当done为False时
                 step += 1                                                                                           # 计算步数
                 action = self.action(state, n_agents)                                                               # 获取动作
                 state, reward, done, info = env.step(action)                                                        # 获取下一个状态、奖励、done标志和信息
                 avg_speed += info["average_speed"]                                                                  # 计算平均速度
-                rendered_frame = env.render(mode="rgb_array")                                                       # 每一轮评估时都进行渲染
                 if video_recorder is not None:                                                                      # 如果视频记录器不为空
+                    rendered_frame = env.render(mode="rgb_array")                                                   # 每一轮评估时都进行渲染
                     video_recorder.add_frame(rendered_frame)                                                        # 根据渲染添加帧
 
                 rewards_i.append(reward)                                                                            # 将奖励添加到rewards_i列表中
                 infos_i.append(info)                                                                                # 将信息添加到infos_i列表中
+
+            # 统计该评估episode的平均DRFI与是否碰撞
+            if len(infos_i) > 0:
+                drfi_vals = [it.get("drfi_mean", 0.0) for it in infos_i]
+                eval_avg_drfis.append(float(np.mean(drfi_vals)))
+            else:
+                eval_avg_drfis.append(0.0)
+            eval_collisions.append(1 if any(v.crashed for v in env.controlled_vehicles) else 0)
 
             vehicle_speed.append(info["vehicle_speed"])                                                             # 将车速添加到vehicle_speed列表中
             vehicle_position.append(info["vehicle_position"])                                                       # 将位置添加到vehicle_position列表中
@@ -323,9 +509,11 @@ class MAPPO:
             steps.append(step)                                                                                      # 将步数添加到steps列表中
             avg_speeds.append(avg_speed / step)                                                                     # 计算平均速度
 
+        self.last_eval_avg_drfi = float(np.mean(eval_avg_drfis)) if len(eval_avg_drfis) > 0 else 0.0
+        self.last_eval_collision_rate = float(np.mean(eval_collisions)) if len(eval_collisions) > 0 else 0.0
+
         if video_recorder is not None:                                                                              # 如果视频记录器不为空
             video_recorder.release()                                                                                # 释放视频记录器
-        env.close()                                                                                                 # 关闭环境
         return rewards, (vehicle_speed, vehicle_position), steps, avg_speeds                                        # 返回奖励、车速、位置、步数和平均速度
 
     # discount roll out rewards
