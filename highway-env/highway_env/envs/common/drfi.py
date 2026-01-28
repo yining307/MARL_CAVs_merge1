@@ -48,9 +48,7 @@ def compute_instant_drfi(controlled_vehicles: List,
     mu = config.get("drfi_mu", 2.0)          # 距离衰减指数
     l = config.get("drfi_l", 15.0)           # 纵向椭圆半轴
     w = config.get("drfi_w", 5.0)            # 横向椭圆半轴
-    k = config.get("drfi_k", 0.03)           # 速度扩张系数
-    k_x = config.get("drfi_k_x", k)
-    k_y = config.get("drfi_k_y", k)
+    k = config.get("drfi_k", 0.03)           # 速度扩张系数(论文中只有一个k)
     alpha = config.get("drfi_alpha", 0.1)    # 对方速度系数
     delta = config.get("drfi_delta", 0.0)    # 加速度系数
     m = config.get("drfi_mass", 1.0)         # 等效质量
@@ -124,11 +122,14 @@ def compute_instant_drfi(controlled_vehicles: List,
             v_other_y_rel = -v_other_x * sin_theta + v_other_y * cos_theta
             
             # === 4. 计算速度扩张后的椭圆尺度 ===
-            # 论文中修正矢量距离|r_m|的分母形如：l·e^(k*|v_{x0}|), w·e^(k*|v_{y0}|)
-            # 说明：截图中的公式没有绝对值符号，因此这里使用速度分量本身；
+            # 【论文公式】v_{x0}是目标车纵向速度, v_{y0}是横向速度
+            # 在高速公路场景中,车辆主要沿道路纵向行驶,横向速度v_y0≈0
+            # 因此只有纵向椭圆l会随速度扩张,横向椭圆w基本不变
             # 为避免exp溢出，将指数裁剪到[-5, 5]
-            expansion_factor_x = np.exp(np.clip(k_x * v_other_x_rel, -5.0, 5.0))
-            expansion_factor_y = np.exp(np.clip(k_y * v_other_y_rel, -5.0, 5.0))
+            v_x0 = v_other_norm  # 目标车纵向速度(近似等于速度模长)
+            v_y0 = 0.0           # 目标车横向速度(高速公路场景下≈0)
+            expansion_factor_x = np.exp(np.clip(k * v_x0, -5.0, 5.0))
+            expansion_factor_y = np.exp(np.clip(v_y0, -5.0, 5.0))  # ≈1.0
             l_expanded = l * expansion_factor_x
             w_expanded = w * expansion_factor_y
             
@@ -170,14 +171,17 @@ def compute_instant_drfi(controlled_vehicles: List,
             else:
                 a_ego = 0.0
             
-            # 方向因子cos(φ0)：目标车速度与相对位置向量夹角
+            # 【论文公式】方向因子计算
+            # cos(φ0) = (v0·ri) / (|v0|·|ri|) - 目标车速度与相对位置向量夹角
+            # 使用全局坐标系下的向量
             if v_other_norm > 0.1 and distance > 0.1:
                 cos_phi0 = (v_other_x * dx + v_other_y * dy) / (v_other_norm * distance)
                 cos_phi0 = float(np.clip(cos_phi0, -1.0, 1.0))
             else:
                 cos_phi0 = 1.0
             
-            # 方向因子cos(φ)：自车速度与场强方向夹角（与r_i同向）
+            # cos(φ) = (v·E) / (|v|·|E|) - 自车速度与场强方向夹角
+            # 场强E方向与相对位置ri一致
             if v_ego_norm > 0.1 and distance > 0.1:
                 cos_phi = (v_ego_x * dx + v_ego_y * dy) / (v_ego_norm * distance)
                 cos_phi = float(np.clip(cos_phi, -1.0, 1.0))
@@ -202,8 +206,10 @@ def compute_instant_drfi(controlled_vehicles: List,
             
             drfi_sum += drfi_contribution
         
-        # 累积的总DRFI裁剪(避免极端值)
-        drfi_sum = np.clip(drfi_sum, 0.0, clip_max * 3.0)
+        # 【修正】动态裁剪上限,避免多车场景下风险信号失真
+        # 上限设为: 单车上限 * 潜在风险源数量
+        max_contributors = max(len(all_vehicles) - 1, 1)  # 排除自己
+        drfi_sum = np.clip(drfi_sum, 0.0, clip_max * min(max_contributors, 10))
         
         # 存储到车辆属性中(供reward计算使用)
         ego_vehicle.drfi_value = drfi_sum

@@ -15,14 +15,10 @@ import highway_env
 import argparse
 import configparser
 import os
-import csv
 from datetime import datetime
 import os
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 
-from functools import partial
-
-from common.subproc_vec_env import SubprocVecEnv, make_gym_env
 
 def parse_args():                                                                                   # 解析参数
     """
@@ -61,19 +57,6 @@ def train(args):                                                                
     dirs = init_dir(output_dir)                                                                     # 初始化保存路径
     copy_file_ppo(dirs['configs'])                                                                  # 复制文件
 
-    train_log_path = os.path.join(dirs['eval_logs'], 'train_metrics.csv')
-    eval_log_path = os.path.join(dirs['eval_logs'], 'eval_metrics.csv')
-    train_log_f = open(train_log_path, 'w', newline='', encoding='utf-8')
-    eval_log_f = open(eval_log_path, 'w', newline='', encoding='utf-8')
-    train_writer = csv.DictWriter(train_log_f, fieldnames=[
-        'episode', 'episode_reward', 'episode_steps', 'avg_speed', 'avg_drfi', 'collision'
-    ])
-    eval_writer = csv.DictWriter(eval_log_f, fieldnames=[
-        'episode', 'eval_reward_mean', 'eval_reward_std', 'eval_avg_drfi', 'eval_collision_rate'
-    ])
-    train_writer.writeheader()
-    eval_writer.writeheader()
-
     if os.path.exists(args.model_dir):                                                              # 如果模型路径存在
         model_dir = args.model_dir                                                                  # 模型路径
     else:                                                                                           # 否则
@@ -99,7 +82,6 @@ def train(args):                                                                
     EPISODES_BEFORE_TRAIN = config.getint('TRAIN_CONFIG', 'EPISODES_BEFORE_TRAIN')                  # 训练前的episode
     EVAL_INTERVAL = config.getint('TRAIN_CONFIG', 'EVAL_INTERVAL')                                  # 评估间隔
     EVAL_EPISODES = config.getint('TRAIN_CONFIG', 'EVAL_EPISODES')                                  # 评估episode
-    n_envs = config.getint('TRAIN_CONFIG', 'n_envs', fallback=1)
     record_video = config.getboolean('TRAIN_CONFIG', 'record_video', fallback=False)
     reward_scale = config.getfloat('TRAIN_CONFIG', 'reward_scale')                                  # 奖励缩放
 
@@ -129,18 +111,25 @@ def train(args):                                                                
         'drfi_delta': config.getfloat('ENV_CONFIG', 'drfi_delta'),
         'drfi_mass': config.getfloat('ENV_CONFIG', 'drfi_mass'),
         'drfi_clip': config.getfloat('ENV_CONFIG', 'drfi_clip'),
+        'adaptive_drfi_weight': config.getboolean('ENV_CONFIG', 'adaptive_drfi_weight', fallback=True),
+        'drfi_weight_min': config.getfloat('ENV_CONFIG', 'drfi_weight_min', fallback=0.0),
+        'drfi_weight_max': config.getfloat('ENV_CONFIG', 'drfi_weight_max', fallback=2.0),
+        'drfi_adapt_rate': config.getfloat('ENV_CONFIG', 'drfi_adapt_rate', fallback=0.05),
+        'drfi_ema_beta': config.getfloat('ENV_CONFIG', 'drfi_ema_beta', fallback=0.95),
+        'collision_rate_high': config.getfloat('ENV_CONFIG', 'collision_rate_high', fallback=0.2),
+        'collision_rate_low': config.getfloat('ENV_CONFIG', 'collision_rate_low', fallback=0.05),
+        'drfi_low': config.getfloat('ENV_CONFIG', 'drfi_low', fallback=0.5),
     }
     traffic_density = env_config['traffic_density']
 
-    if n_envs <= 1:
-        env = make_gym_env(env_id, env_config)
-    else:
-        make_env_fns = []
-        for i in range(n_envs):
-            cfg_i = dict(env_config)
-            cfg_i['seed'] = base_seed + i
-            make_env_fns.append(partial(make_gym_env, env_id, cfg_i))
-        env = SubprocVecEnv(make_env_fns)
+    env = gym.make(env_id)
+    env.config.update(env_config)
+
+    try:
+        env.seed = env.config['seed']
+        env.unwrapped.seed = env.config['seed']
+    except Exception:
+        pass
 
     T = int(env_config['duration'] * env_config['policy_frequency'])
     assert T % ROLL_OUT_N_STEPS == 0                                                            # 断言        # 确保T能被滚动步数整除
@@ -173,6 +162,15 @@ def train(args):                                                                
     env_eval.config['drfi_mass'] = config.getfloat('ENV_CONFIG', 'drfi_mass')                       # 等效质量
     env_eval.config['drfi_clip'] = config.getfloat('ENV_CONFIG', 'drfi_clip')                       # DRFI裁剪上限
 
+    env_eval.config['adaptive_drfi_weight'] = config.getboolean('ENV_CONFIG', 'adaptive_drfi_weight', fallback=True)
+    env_eval.config['drfi_weight_min'] = config.getfloat('ENV_CONFIG', 'drfi_weight_min', fallback=0.0)
+    env_eval.config['drfi_weight_max'] = config.getfloat('ENV_CONFIG', 'drfi_weight_max', fallback=2.0)
+    env_eval.config['drfi_adapt_rate'] = config.getfloat('ENV_CONFIG', 'drfi_adapt_rate', fallback=0.05)
+    env_eval.config['drfi_ema_beta'] = config.getfloat('ENV_CONFIG', 'drfi_ema_beta', fallback=0.95)
+    env_eval.config['collision_rate_high'] = config.getfloat('ENV_CONFIG', 'collision_rate_high', fallback=0.2)
+    env_eval.config['collision_rate_low'] = config.getfloat('ENV_CONFIG', 'collision_rate_low', fallback=0.05)
+    env_eval.config['drfi_low'] = config.getfloat('ENV_CONFIG', 'drfi_low', fallback=0.5)
+
     try:
         env_eval.seed = env_eval.config['seed']
         env_eval.unwrapped.seed = env_eval.config['seed']
@@ -183,9 +181,7 @@ def train(args):                                                                
     action_dim = env.n_a                                                                            # 动作维度
     test_seeds = args.evaluation_seeds                                                              # 测试种子
 
-    effective_memory_capacity = MEMORY_CAPACITY * max(1, n_envs)
-
-    mappo = MAPPO(env=env, memory_capacity=effective_memory_capacity,
+    mappo = MAPPO(env=env, memory_capacity=MEMORY_CAPACITY,
                   state_dim=state_dim, action_dim=action_dim,
                   batch_size=BATCH_SIZE, entropy_reg=ENTROPY_REG,
                   roll_out_n_steps=ROLL_OUT_N_STEPS,
@@ -201,46 +197,18 @@ def train(args):                                                                
     mappo.load(model_dir, train_mode=True)                                                          # 加载模型  # 训练模式  # 如果存在  # 模型路径
     eval_rewards = []                                                                               # 评估奖励  # 空列表，用于存放评估奖励
 
-    try:
-        while mappo.n_episodes < MAX_EPISODES:                                                          # 当episode小于最大episode时
-            mappo.interact()                                                                            # 交互
-
-            completed_stats = mappo.pop_completed_episode_stats()
-            for st in completed_stats:
-                train_writer.writerow(st)
-                train_log_f.flush()
-
-            if mappo.n_episodes >= EPISODES_BEFORE_TRAIN:                                               # 如果episode大于等于训练前的episode
-                mappo.train()                                                                           # 训练
-
-            eval_points = [st['episode'] for st in completed_stats if (st['episode'] % EVAL_INTERVAL == 0)]
-            if len(eval_points) > 0:
-                rewards, _, _, _ = mappo.evaluation(env_eval, dirs['train_videos'], EVAL_EPISODES, record_video=record_video)      # 评估
-                rewards_mu, rewards_std = agg_double_list(rewards)                                      # 奖励均值/标准差
-
-                eval_avg_drfi = getattr(mappo, 'last_eval_avg_drfi', 0.0)
-                eval_collision_rate = getattr(mappo, 'last_eval_collision_rate', 0.0)
-
-                for ep in eval_points:
-                    print("Episode %d, Average Reward %.2f" % (ep, rewards_mu))
-                    eval_rewards.append(rewards_mu)
-                    eval_writer.writerow({
-                        'episode': ep,
-                        'eval_reward_mean': float(rewards_mu),
-                        'eval_reward_std': float(rewards_std),
-                        'eval_avg_drfi': eval_avg_drfi,
-                        'eval_collision_rate': eval_collision_rate,
-                    })
-                    eval_log_f.flush()
-
-                mappo.save(dirs['models'], mappo.n_episodes)                                            # 保存模型
-    finally:
-        try:
-            env.close()
-        except Exception:
-            pass
-        train_log_f.close()
-        eval_log_f.close()
+    while mappo.n_episodes < MAX_EPISODES:                                                          # 当episode小于最大episode时
+        mappo.interact()                                                                            # 交互
+        if mappo.n_episodes >= EPISODES_BEFORE_TRAIN:                                               # 如果episode大于等于训练前的episode
+            mappo.train()                                                                           # 训练
+        if mappo.episode_done and ((mappo.n_episodes + 1) % EVAL_INTERVAL == 0):                    # 如果episode结束  # 并且  # 模型的episode+1能被评估间隔整除
+            env_eval.config['drfi_weight'] = float(env.config.get('drfi_weight', env_eval.config.get('drfi_weight', 0.0)))  # 同步最新drfi_weight
+            rewards, _, _, _ = mappo.evaluation(env_eval, dirs['train_videos'], EVAL_EPISODES, record_video=record_video)      # 评估
+            rewards_mu, rewards_std = agg_double_list(rewards)                                      # 奖励均值  # 奖励标准差
+            print("Episode %d, Average Reward %.2f" % (mappo.n_episodes + 1, rewards_mu))           # 打印
+            eval_rewards.append(rewards_mu)                                                         # 评估奖励列表添加奖励均值
+            # save the model
+            mappo.save(dirs['models'], mappo.n_episodes + 1)                                        # 保存模型  # 保存路径  # episode+1
 
     # save the model
     mappo.save(dirs['models'], MAX_EPISODES + 2)                                                    # 保存模型  # 保存路径  # 最大episode+2
