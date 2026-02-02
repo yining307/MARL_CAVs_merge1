@@ -479,6 +479,9 @@ class AbstractEnv(gym.Env):
         # action is a tuple, e.g., (2, 3, 0, 1)
         self._simulate(self.new_action)
 
+        if hasattr(self, "_before_reward"):
+            self._before_reward(action)
+
         obs = self.observation_type.observe()
         reward = self._reward(action)
         terminal = self._is_terminal()

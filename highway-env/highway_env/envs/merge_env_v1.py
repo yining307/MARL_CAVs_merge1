@@ -284,6 +284,15 @@ class MergeEnv(AbstractEnv):
             config=self.config
         )
 
+    def _before_reward(self, action) -> None:
+        if self.config.get("use_drfi", False):
+            drfi_mean, drfi_dict = self._compute_instant_drfi()
+            self._last_drfi_mean = drfi_mean
+            self._last_drfi_values = drfi_dict
+        else:
+            self._last_drfi_mean = 0.0
+            self._last_drfi_values = {}
+
     def step(self, action: int) -> Tuple[np.ndarray, float, bool, dict]:                                        # 步骤
         agent_info = []                                                                                         # 代理信息
         obs, reward, done, info = super().step(action)                                                          # 调用父类的步骤
@@ -292,14 +301,8 @@ class MergeEnv(AbstractEnv):
             agent_info.append([v.position[0], v.position[1], v.speed])                                          # 添加车辆的位置和速度
         info["agents_info"] = agent_info                                                                        # 智能体信息
 
-        # === 计算DRFI(在计算reward之前) ===
-        if self.config.get("use_drfi", False):
-            drfi_mean, drfi_dict = self._compute_instant_drfi()
-            info["drfi_mean"] = drfi_mean
-            info["drfi_values"] = drfi_dict
-        else:
-            info["drfi_mean"] = 0.0
-            info["drfi_values"] = {}
+        info["drfi_mean"] = getattr(self, "_last_drfi_mean", 0.0)
+        info["drfi_values"] = getattr(self, "_last_drfi_values", {})
         
         # === local_reward逐车计算（修复多智能体action传入tuple时的reward计算问题） ===
         if isinstance(action, (tuple, list, np.ndarray)):
@@ -477,7 +480,7 @@ class MergeEnv(AbstractEnv):
             self.controlled_vehicles.append(ego_vehicle)                                                        # 添加车辆
             road.vehicles.append(ego_vehicle)                                                                   # 添加车辆
 
-        """spawn the HDV on the main road first"""
+        """spawn the HDV on the straight road first"""
         for _ in range(num_HDV // 2):                                                                           # 对于每一个HDV
             lane_id = np.random.choice([0, 1])                                                                  # 随机选择主路车道(0或1)
             road.vehicles.append(
